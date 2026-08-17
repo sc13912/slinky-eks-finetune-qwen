@@ -1,0 +1,32 @@
+# gp3 block storage for slurmctld's StateSaveLocation PVC.
+#
+# WHY THIS EXISTS, and why EFS cannot do this job:
+#   /shared is EFS (RWX) because the login pod and BOTH slurmd pods, on three
+#   different nodes, must see the same files at once. An EBS volume attaches to a
+#   single node, so it could never serve that.
+#   StateSaveLocation is the opposite: ONE pod (slurmctld) writing Slurm's job
+#   queue state with file locking, latency-sensitive. That is textbook RWO block
+#   storage, not a network filesystem.
+#
+# WHY WE MUST CREATE IT: a fresh EKS 1.36 cluster ships exactly one StorageClass,
+# gp2 -- and it uses the provisioner `kubernetes.io/aws-ebs`, the IN-TREE legacy
+# driver that was REMOVED in Kubernetes 1.27+. So the default class is a vestige
+# that cannot provision on this cluster. Omit storageClassName and slurmctld's PVC
+# inherits that broken default and sits Pending with an unhelpful event.
+# This class points at the ebs.csi.aws.com CSI driver we installed as an EKS addon,
+# which is what actually works.
+#
+# Verified on the live cluster before writing this:
+#   $ kubectl get sc
+#   NAME   PROVISIONER             ...
+#   gp2    kubernetes.io/aws-ebs   <- legacy, default, cannot provision on 1.36
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: gp3
+provisioner: ebs.csi.aws.com
+volumeBindingMode: WaitForFirstConsumer
+allowVolumeExpansion: true
+parameters:
+  type: gp3
+  encrypted: "true"

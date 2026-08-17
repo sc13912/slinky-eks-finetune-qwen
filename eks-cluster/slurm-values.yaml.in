@@ -1,0 +1,180 @@
+# Helm values for the Slinky slurm chart 1.2.1 (= Slurm 26.05).
+#
+# VERSION PAIRING -- these move together, never one alone:
+#   chart 1.2.1  ->  appVersion 26.05  ->  slurmd base 26.05.2-ubuntu24.04
+# A 25.11 image under a 26.05 control plane is a major-version skew.
+#
+# This file IS the cluster definition: it replaces the slurm.conf, gres.conf,
+# cgroup.conf and hand-copied munge.key from the bare-EC2 build.
+#
+# Every key below is either the SchedMD chart's own API, a standard Kubernetes
+# field (affinity / volumes / resources), Slurm's own config syntax (Gres,
+# gres.conf), or a device-plugin resource name (nvidia.com/gpu,
+# vpc.amazonaws.com/efa). Rendered into slurm-values.yaml at install time, which
+# sed-substitutes the __PLACEHOLDER__ tokens (see the blog's Slinky-install step).
+
+# Keep every non-compute component off the $4.60/hr GPU nodes.
+coreNodesOnly: &coreNodesOnly
+  nodeAffinity:
+    requiredDuringSchedulingIgnoredDuringExecution:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - key: role
+              operator: In
+              values: ["core"]
+
+controller:
+  persistence:
+    storageClassName: gp3     # StateSaveLocation survives a controller restart
+  podSpec:
+    affinity: *coreNodesOnly
+  # GresTypes is MANDATORY and easy to miss. Without it slurmctld SILENTLY
+  # DISCARDS every Gres declaration -- sinfo shows GRES=(null), no error is
+  # logged, the node is not drained, and --gres=gpu:4 simply never schedules.
+  # slurmd was passing 'Gres=gpu:nvidia_l4:4' correctly the whole time; the
+  # controller was throwing it away because slurm.conf had no GresTypes line.
+  # The type must match what AutoDetect=nvidia reports (see nodesets below).
+  extraConfMap:
+    GresTypes: ["gpu"]
+
+# Accounting OFF on purpose. This is also the chart's default, but it is stated
+# explicitly because it is a deliberate choice, not an oversight: enabling it
+# starts slurmdbd, which needs a SQL database, which is why this PoC deploys no
+# MariaDB. Consequence: sacct does not work; squeue and scontrol do, which is all
+# we need to learn Slinky.
+# To enable later: set enabled: true and provide a database reachable at host
+# mariadb, database slurm_acct_db, user slurm, secret mariadb-password -- all the
+# chart's own defaults, so nothing else here changes.
+accounting:
+  enabled: false
+
+restapi:
+  podSpec:
+    affinity: *coreNodesOnly
+
+loginsets:
+  slinky:
+    enabled: true
+    replicas: 1
+    login:
+      volumeMounts:
+        - name: shared
+          mountPath: /shared
+    # NOTE: in chart 1.2.x these two moved UP a level, out of `login:`. They are
+    # loginset-level keys now (see `helm show values ... | grep -A10 loginsetDefaults`).
+    # Left under login: they are silently ignored and you get a login node that
+    # refuses your key.
+    rootSshAuthorizedKeys: |
+      __SSH_PUBKEY__
+    extraSshdConfig: |
+      AuthorizedKeysFile /root/.ssh/authorized_keys
+      PasswordAuthentication no
+      PubkeyAuthentication yes
+      PermitRootLogin yes
+      Port 22
+    podSpec:
+      affinity: *coreNodesOnly
+      volumes:
+        - name: shared
+          persistentVolumeClaim:
+            claimName: shared-pvc
+    service:
+      # A real internet-facing NLB, so the lab behaves like an actual HPC cluster:
+      # you ssh to the login node and run sbatch. Locked down hard:
+      #   - dedicated SG (__LOGIN_SG__, created in 03b) allowing tcp/22 from ONE
+      #     address, your home IP. Nothing else can reach it.
+      #   - the SG is named and auditable, rather than rules injected into the
+      #     shared node SG (which is what loadBalancerSourceRanges would do).
+      # Requires the AWS Load Balancer Controller -- see alb-install.sh.
+      # kubectl exec still works and needs none of this; the NLB is for realism.
+      metadata:
+        annotations:
+          # 'external' hands the Service to the AWS Load Balancer Controller
+          # instead of the legacy in-tree controller, which cannot attach an SG.
+          service.beta.kubernetes.io/aws-load-balancer-type: external
+          service.beta.kubernetes.io/aws-load-balancer-nlb-target-type: ip
+          service.beta.kubernetes.io/aws-load-balancer-scheme: internet-facing
+          service.beta.kubernetes.io/aws-load-balancer-security-groups: __LOGIN_SG__
+          # Do NOT let the controller auto-add its own permissive rules to the
+          # node SG; 03b.5 added exactly the one rule we want.
+          service.beta.kubernetes.io/aws-load-balancer-manage-backend-security-group-rules: "false"
+      spec:
+        type: LoadBalancer
+        # MUST be set explicitly, or the operator fights the ALB controller forever.
+        # The controller injects loadBalancerClass: service.k8s.aws/nlb into the
+        # Service it adopts; the operator then patches the Service back to match
+        # the LoginSet CR, which had no such field -- and loadBalancerClass is
+        # IMMUTABLE, so every reconcile fails with:
+        #   spec.loadBalancerClass: Invalid value: null: may not change once set
+        # The NLB still works, but the operator logs an error every ~10s forever.
+        # Declaring it here makes the CR and the live Service agree.
+        loadBalancerClass: service.k8s.aws/nlb
+      port: 22
+
+nodesets:
+  slinky:
+    enabled: true
+    # 2 pods x 4 GPUs = 8 ranks, same shape as the bare-EC2 build: NCCL over PCIe
+    # inside a node, over EFA between them. The AWS blueprint's 4 pods x 1 GPU is
+    # 4 ranks and ALL inter-node -- it never exercises the intra-node path, where
+    # the most interesting bug of the last build lived.
+    replicas: 2
+    slurmd:
+      image:
+        repository: __ACCOUNT__.dkr.ecr.__REGION__.amazonaws.com/dlc-slurmd-qwen
+        tag: 26.05.2-torch2.9-cu130-mpi
+      # NOTE: no cpu/memory limits on purpose. The chart turns container limits
+      # into POD_CPUS/POD_MEMORY, which slurmd's entrypoint converts into
+      # CoreSpecCount/MemSpecLimit -- resources RESERVED AWAY from jobs. Left
+      # unset, slurmd runs -Z and auto-detects the whole node. That also removes
+      # the RealMemory footgun from the bare-EC2 build, where claiming more than
+      # 'slurmd -C' reports silently drained the node.
+      resources:
+        limits:
+          nvidia.com/gpu: "4"           # all 4 L4s; this pod owns the node
+          vpc.amazonaws.com/efa: "1"    # g6.12xlarge has exactly 1; more = Pending
+                                        # more leaves the pod Pending forever.
+        requests:
+          nvidia.com/gpu: "4"
+          vpc.amazonaws.com/efa: "1"
+      volumeMounts:
+        - name: shared
+          mountPath: /shared
+        - name: shmem
+          mountPath: /dev/shm           # 64MB default is too small for NCCL
+    podSpec:
+      nodeSelector:
+        role: gpu
+      tolerations:
+        - key: nvidia.com/gpu
+          operator: Exists
+          effect: NoSchedule
+      volumes:
+        - name: shared
+          persistentVolumeClaim:
+            claimName: shared-pvc
+        - name: shmem
+          hostPath:
+            path: /dev/shm
+    extraConfMap:
+      # MUST match what AutoDetect=nvidia reports, not what you would call the
+      # card. On g6.12xlarge `slurmd -C` says:
+      #     Gres=gpu:nvidia_l4:4
+      # so the type is `nvidia_l4`, NOT `l4`. Get it wrong and Slurm registers the
+      # node with GRES=(null) -- no error, no drain, the GPUs simply are not
+      # schedulable and --gres=gpu:4 never runs. Verify with:
+      #   kubectl -n slurm exec slurm-worker-slinky-0 -c slurmd -- slurmd -C
+      Gres: ["gpu:nvidia_l4:4"]
+    partition:
+      enabled: true
+      configMap:
+        State: UP
+        MaxTime: "24:00:00"
+        # Default=YES or every sbatch needs an explicit -p slinky. Without it:
+        #   "allocation failure: No partition specified or system default partition"
+        # Our sbatch files do not name a partition, so this must be set.
+        Default: "YES"
+
+configFiles:
+  gres.conf: |
+    AutoDetect=nvidia

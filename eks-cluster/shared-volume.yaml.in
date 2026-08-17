@@ -1,0 +1,47 @@
+# The /shared filesystem -- our replacement for the bare-EC2 NFS /scratch.
+#
+# Rendered by efs-setup.sh: __EFS_ID__ is substituted with the real filesystem
+# id, producing shared-volume.yaml. Apply that, not this.
+#
+# Static PV + one RWX PVC on purpose: we want ONE filesystem that every pod mounts
+# at the same path with the same contents. Dynamic provisioning would hand each
+# claim its own access point and its own empty directory -- the opposite of what a
+# Slurm shared directory is for. storageClassName "" (empty, not omitted) is what
+# tells Kubernetes to skip the provisioner and bind these two statically.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: slurm
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: shared-pv
+spec:
+  capacity:
+    # Bookkeeping only. EFS is elastic; this neither reserves nor caps anything.
+    storage: 100Gi
+  volumeMode: Filesystem
+  accessModes:
+    - ReadWriteMany
+  # Retain: deleting the PVC must never delete the filesystem holding your
+  # trained adapters and the model cache.
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: ""
+  csi:
+    driver: efs.csi.aws.com
+    volumeHandle: __EFS_ID__
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: shared-pvc
+  namespace: slurm
+spec:
+  accessModes:
+    - ReadWriteMany
+  storageClassName: ""
+  resources:
+    requests:
+      storage: 100Gi
+  volumeName: shared-pv

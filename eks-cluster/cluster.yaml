@@ -1,0 +1,135 @@
+# eksctl config for the Slinky lab. Plain YAML, real values, no templating.
+# Create with:  eksctl create cluster -f cluster.yaml
+#
+# Two node groups:
+#   core : 2x m6i.2xlarge (no GPU) -- slurmctld, slurmrestd, login, the operator
+#   gpu  : 2x g6.12xlarge (4x L4 each) -- slurmd only, EFA on, single AZ
+#
+# Why managed node groups and not EKS Auto Mode: EFA DRA is unsupported on Auto
+# Mode, its consolidation fights long-lived slurmd pods, Bottlerocket gives you no
+# SSH for debugging, and it adds $0.359/hr per g6.12xlarge.
+apiVersion: eksctl.io/v1alpha5
+kind: ClusterConfig
+
+metadata:
+  name: slinky-qwen
+  region: us-west-2
+  # 1.36 = current EKS default, standard support to Aug 2027.
+  # (Slinky's charts only require >= 1.29, so nothing here holds us back.)
+  version: "1.36"
+  tags:
+    project: slinky-qwen-finetune
+
+# MUST be set explicitly, and MUST include the GPU nodegroup's AZ.
+#
+# Left unset, eksctl picks the first 3 AZs alphabetically -- here that was
+# 2a, 2b, 2d, which does NOT include the 2c our GPU nodes are pinned to. The
+# cluster would build fine and then the gpu nodegroup would fail, because there
+# is no subnet in the AZ it demands.
+#
+# Two AZs is all EKS needs for the control plane, so that's all we create: 2c for
+# the GPU nodes (EFA cannot cross an AZ) plus one more to satisfy the requirement.
+availabilityZones: ["us-west-2c", "us-west-2a"]
+
+# EXPLICITLY OFF, not left to the default.
+#
+# In eksctl 0.229.0 Auto Mode is opt-in (IsAutoModeEnabled() requires
+# autoModeConfig.enabled == true), so omitting this block behaves the same today.
+# But the default could flip in a future release, and this cluster genuinely
+# cannot run on Auto Mode: EFA DRA is unsupported there, its consolidation would
+# evict long-lived slurmd pods mid-job, Bottlerocket gives no SSH for EFA/NCCL
+# forensics, and it bills an extra $0.359/hr per g6.12xlarge. Say no out loud so a
+# version bump can never silently change the architecture.
+autoModeConfig:
+  enabled: false
+
+cloudWatch:
+  clusterLogging:
+    enableTypes: []            # off: keeps CloudWatch cost at zero
+
+iam:
+  withOIDC: true               # the EFS CSI driver needs this for its IRSA role
+  serviceAccounts:
+    - metadata:
+        name: efs-csi-controller-sa
+        namespace: kube-system
+      wellKnownPolicies:
+        efsCSIController: true
+
+addons:
+  - name: vpc-cni
+    version: latest
+  - name: coredns
+    version: latest
+  - name: kube-proxy
+    version: latest
+  - name: aws-ebs-csi-driver   # slurmctld statesave PVC
+    version: latest
+    wellKnownPolicies:
+      ebsCSIController: true
+  - name: aws-efs-csi-driver   # the /shared filesystem
+    version: latest
+
+managedNodeGroups:
+  - name: core
+    # 8 vCPU / 32GiB each. Comfortable for slurmctld + slurmrestd + login + the
+    # operator + cert-manager, with room for accounting (slurmdbd + a database) or
+    # kube-prometheus/DCGM if you add them later.
+    instanceType: m6i.2xlarge
+    minSize: 2
+    maxSize: 3
+    desiredCapacity: 2
+    volumeSize: 100
+    volumeType: gp3
+    privateNetworking: true
+    labels:
+      role: core
+    iam:
+      withAddonPolicies:
+        ebs: true
+        efs: true
+
+  - name: gpu
+    instanceType: g6.12xlarge
+    minSize: 2
+    maxSize: 2
+    desiredCapacity: 2
+    volumeSize: 300            # the slurmd image is ~8.4GB; DLC layers need room
+    volumeType: gp3
+
+    # ONE AZ, mandatory: EFA's OS-bypass traffic cannot cross an Availability
+    # Zone. eksctl enforces this too -- an efaEnabled group must have exactly one
+    # subnet or AZ. us-west-2c verified (2026-08-10) to have capacity for 2;
+    # 2a served only 1, 2b and 2d were empty. Only a real run-instances reveals
+    # capacity (--dry-run checks perms only); pick an AZ that can serve 2.
+    availabilityZones: ["us-west-2c"]
+    privateNetworking: true
+
+    # This single flag does four things:
+    #   1. creates an EFA security group with the all-traffic self-reference on
+    #      BOTH ingress and egress (the "Unreachable remote / RC 113" bug from
+    #      the bare-EC2 build -- now impossible to get wrong)
+    #   2. promotes the primary NIC to interfaceType "efa" (EFA *with* ENA, so it
+    #      still carries a normal IP) -- g6.12xlarge has only 1 network card
+    #   3. creates a cluster placement group
+    #   4. installs the EFA *and* NVIDIA device plugins on the cluster
+    efaEnabled: true
+
+    # AL2023 NVIDIA AMI is chosen automatically for GPU instance types: NVIDIA
+    # driver 580, container toolkit, and the EFA kernel module are baked in.
+    # No GPU operator needed.
+    amiFamily: AmazonLinux2023
+
+    labels:
+      role: gpu
+
+    # Taint so only slurmd (which tolerates it) lands on the $4.60/hr nodes.
+    taints:
+      - key: nvidia.com/gpu
+        value: "true"
+        effect: NoSchedule
+
+
+    iam:
+      withAddonPolicies:
+        efs: true

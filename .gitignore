@@ -1,0 +1,13 @@
+# Rendered manifests (output of sed on the .in templates) — regenerate per environment
+eks-cluster/slurm-values.yaml
+eks-cluster/shared-volume.yaml
+
+# Fetched at runtime — regenerate with alb-install.sh
+eks-cluster/alb-iam-policy.json
+
+# Local build logs
+*.log
+
+# Editor / OS cruft
+.DS_Store
+*~
